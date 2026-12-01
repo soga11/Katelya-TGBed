@@ -3140,7 +3140,7 @@
         <div class="history-grid">
           <div
             class="history-item"
-            v-for="(item, index) in uploadHistory"
+            v-for="(item, index) in visibleHistory"
             :key="index"
             :class="{ selected: item.selected }"
             @click="toggleHistorySelect(index)"
@@ -3150,6 +3150,8 @@
             <img
               v-if="isImageFile(getDisplayName(item))"
               :src="getLocalFileUrl(item) || null"
+              loading="lazy"
+              decoding="async"
               @error="handleHistoryImgError($event, item)"
             />
             <!-- 非图片文件显示图标 -->
@@ -3187,6 +3189,18 @@
               </button>
             </div>
           </div>
+        </div>
+
+        <!-- 分批渲染：默认只加载最近若干条，避免一次拉取上百张缩略图 -->
+        <div
+          class="history-load-more"
+          v-if="uploadHistory.length > historyRenderLimit"
+          style="text-align: center; margin-top: 12px"
+        >
+          <el-button size="small" @click="loadMoreHistory">
+            加载更多（已显示 {{ visibleHistory.length }} /
+            {{ uploadHistory.length }}）
+          </el-button>
         </div>
       </div>
 
@@ -3474,6 +3488,8 @@
           uploadingFiles: [],
           uploadedFiles: [],
           uploadHistory: [],
+          // 上传历史默认渲染条数，避免一次性请求上百张缩略图打爆 KV 读取额度
+          historyRenderLimit: 60,
           linkFormat: "url",
           previewData: null, // 新的预览数据对象
           toasts: [],
@@ -3634,9 +3650,13 @@
               this.uploadHistory.every((f) => f.selected)
             );
           },
+          // 只渲染前 N 条，索引与原数组一致（从 0 开始的前缀切片），
+          // 因此 toggleHistorySelect(index) / removeFromHistory(index) 无需改动。
+          visibleHistory() {
+            return this.uploadHistory.slice(0, this.historyRenderLimit);
+          },
           historyStats() {
-            const stats = { images: 0, videos: 0, others: 0, totalSize: 0 };
-            this.uploadHistory.forEach((item) => {
+            const stats = { images: 0, videos: 0, others: 0, totalSize: 0 };            this.uploadHistory.forEach((item) => {
               const ext = item.name.split(".").pop().toLowerCase();
               if (["jpg", "jpeg", "png", "gif", "webp", "bmp"].includes(ext)) {
                 stats.images++;
@@ -5235,6 +5255,10 @@
           selectAllHistory() {
             const newState = !this.isAllHistorySelected;
             this.uploadHistory.forEach((f) => (f.selected = newState));
+          },
+
+          loadMoreHistory() {
+            this.historyRenderLimit += 60;
           },
 
           toggleHistorySelect(index) {

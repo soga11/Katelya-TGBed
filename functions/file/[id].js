@@ -11,7 +11,22 @@ import {
   shouldWriteTelegramMetadata,
 } from '../utils/telegram.js';
 
-const STORAGE_PREFIXES = ['img:', 'vid:', 'aud:', 'doc:', 'r2:', 's3:', 'discord:', 'hf:', 'webdav:', 'github:', ''];
+// 顺序即探测顺序，直接决定单次请求的 KV 读取次数。
+// 裸键（Telegram 直传的 `${fileId}.${ext}`）占绝大多数，必须排在第一位，
+// 否则每次都要先空转 10 次再命中，一次图片请求会消耗 11 次 KV 读。
+const STORAGE_PREFIXES = ['', 'img:', 'vid:', 'aud:', 'doc:', 'r2:', 's3:', 'discord:', 'hf:', 'webdav:', 'github:'];
+
+// 图片/文件内容寻址、永不变化，命中边缘缓存后不再回源 KV。
+// 24 小时而不是 1 年：拉黑/设密码之类元数据变更能在一天内生效。
+const FILE_CACHE_TTL = 86400;
+const FILE_CACHE_PREFIX = '/__cache';
+
+function buildFileCacheKey(request) {
+  const url = new URL(request.url);
+  // 只按 origin + pathname 缓存，忽略 ?password= / ?v= 之类的查询参数，
+  // 避免同一张图被拆成多份缓存；带口令或次数限制的分享链接不会进入缓存。
+  return new Request(`${url.origin}${FILE_CACHE_PREFIX}${url.pathname}`, { method: 'GET' });
+}
 
 const MIME_TYPES = {
   mp4: 'video/mp4',
@@ -76,6 +91,16 @@ export async function serveFile(context, { browser = false } = {}) {
   }
 
   try {
+    // 边缘缓存优先：命中即 0 次 KV 读、0 次回源。
+    // 只有 GET 且不带 Range 的请求参与缓存，避免把 206 分段内容写进缓存。
+    const cacheKey = (request.method === 'GET' && !request.headers.has('Range') && typeof caches !== 'undefined' && caches.default)
+      ? buildFileCacheKey(request)
+      : null;
+    if (cacheKey) {
+      const cached = await caches.default.match(cacheKey).catch(() => null);
+      if (cached) return cached;
+    }
+
     const rawFileId = String(params.id || '');
     if (!rawFileId) {
       return errorResponse('Missing file id', 400);
@@ -138,13 +163,39 @@ export async function serveFile(context, { browser = false } = {}) {
       }
     }
 
+    // 只缓存"无口令、无次数/时效限制、未被拉黑"的普通直链。
+    // 分享类链接继续走 no-store，避免密码被边缘缓存绕过。
+    if (cacheKey && response.status === 200 && isCacheableRecord(record?.metadata, env)) {
+      response.headers.set('Cache-Control', `public, max-age=${FILE_CACHE_TTL}`);
+      response.headers.set('CDN-Cache-Control', `public, max-age=${FILE_CACHE_TTL}`);
+      const cacheEntry = response.clone();
+      if (typeof context.waitUntil === 'function') {
+        context.waitUntil(caches.default.put(cacheKey, cacheEntry).catch(() => {}));
+      }
+    }
+
     if (request.method === 'POST' && response.ok) return sharePassword.forceAttachment(response);
     if (request.method === 'HEAD') return new Response(null, response);
     return response;
   } catch (error) {
     console.error('file route error:', error);
-    return errorResponse(`File proxy error: ${error?.message || 'Unknown error'}`, 502);
+    const message = String(error?.message || '');
+    // KV 每日读取额度用尽时不要抛 502 白页，给一个可重试的 503。
+    if (/limit exceeded|KV (get|put|list)/i.test(message)) {
+      return busyResponse();
+    }
+    return errorResponse(`File proxy error: ${message || 'Unknown error'}`, 502);
   }
+}
+
+function isCacheableRecord(metadata, env) {
+  if (env?.WhiteList_Mode === 'true') return false;
+  if (!metadata) return false;
+  if (metadata.sharePasswordHash) return false;
+  if (Number(metadata.shareMaxDownloads || 0) > 0) return false;
+  if (Number(metadata.shareExpiresAt || 0) > 0) return false;
+  if (shouldBlock(metadata)) return false;
+  return true;
 }
 
 function inferStorageType(name, metadata = {}) {
@@ -206,6 +257,14 @@ function errorResponse(message, status = 500) {
   addCorsHeaders(headers);
   headers.set('Cache-Control', 'no-store, max-age=0');
   return new Response(message, { status, headers });
+}
+
+function busyResponse() {
+  const headers = new Headers();
+  addCorsHeaders(headers);
+  headers.set('Cache-Control', 'no-store, max-age=0');
+  headers.set('Retry-After', '3600');
+  return new Response('存储读取额度暂时用尽，请稍后重试', { status: 503, headers });
 }
 
 function shouldBlock(metadata = {}) {
