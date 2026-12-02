@@ -3460,7 +3460,10 @@
         data: {
           baseURL: document.location.origin,
           publicBaseUrl: "",
-          usePublicBaseUrl: false,
+          // 默认勾选：链接统一用 PUBLIC_BASE_URL 返回，避免落到 *.pages.dev 预览域名
+          // 导致同一文件在不同域名下各占一份边缘缓存、链接随部署失效。
+          // 若 /api/status 未返回 publicBaseUrl，下面 syncStatus 会自动改回 false。
+          usePublicBaseUrl: true,
           isDragging: false,
           showUrlInput: false,
           urlToUpload: "",
