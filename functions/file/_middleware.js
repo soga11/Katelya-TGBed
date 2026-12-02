@@ -51,6 +51,14 @@ async function fileCache(context) {
   if (response.headers.has('Set-Cookie')) return response;
   if (response.headers.has('Content-Range')) return response;
 
+  // 只放大路由层已经明确允许缓存的响应，不自行改判。
+  // [id].js 会把带口令/下载次数/有效期的分享链接标成 no-store，
+  // 这里必须尊重它，否则边缘缓存会让次数限制和过期时间形同虚设。
+  const upstreamCacheControl = (response.headers.get('Cache-Control') || '').toLowerCase();
+  if (upstreamCacheControl.includes('no-store') || !upstreamCacheControl.includes('public')) {
+    return response;
+  }
+
   const headers = new Headers(response.headers);
   headers.set('Cache-Control', `public, max-age=${CACHE_TTL_SECONDS}`);
   headers.set('CDN-Cache-Control', `public, max-age=${CACHE_TTL_SECONDS}`);
